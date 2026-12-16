@@ -1,0 +1,94 @@
+import sqlite3
+
+conn = sqlite3.connect('bot_database.db')
+c = conn.cursor()
+
+c.execute('''
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    voice_time INTEGER DEFAULT 0,
+    coins INTEGER DEFAULT 0,
+    last_bonus_time TEXT
+    stream_time INTEGER DEFAULT 0
+)
+''')
+
+c.execute('''
+CREATE TABLE IF NOT EXISTS isolations (
+    user_id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    role_ids TEXT NOT NULL,
+    release_time TEXT NOT NULL
+)
+''')
+
+conn.commit()
+
+
+def get_user(user_id):
+    c.execute('SELECT * FROM users WHERE user_id = ?', (user_id,))
+    return c.fetchone()
+
+
+def add_user(user_id):
+    c.execute('INSERT INTO users (user_id) VALUES (?)', (user_id,))
+    conn.commit()
+
+
+def update_voice_time(user_id, voice_time):
+    c.execute('UPDATE users SET voice_time = voice_time + ? WHERE user_id = ?', (voice_time, user_id))
+    conn.commit()
+
+
+def update_stream_time(user_id, stream_time):
+    c.execute('UPDATE users SET stream_time = COALESCE(stream_time, 0) + ? WHERE user_id = ?', (stream_time, user_id))
+    conn.commit()
+
+
+def update_coins(user_id, coins):
+    c.execute('UPDATE users SET coins = coins + ? WHERE user_id = ?', (coins, user_id))
+    conn.commit()
+
+
+def update_bonus_time(user_id, bonus_time):
+    c.execute('UPDATE users SET last_bonus_time = ? WHERE user_id = ?', (bonus_time, user_id))
+    conn.commit()
+
+
+def get_last_bonus_time(user_id):
+    c.execute('SELECT last_bonus_time FROM users WHERE user_id = ?', (user_id,))
+    result = c.fetchone()
+    return result[0] if result is not None else None
+
+
+def get_all_users():
+    c.execute('SELECT user_id, voice_time, coins, stream_time FROM users')
+    return c.fetchall()
+
+
+def add_isolation(user_id, guild_id, channel_id, role_ids_json, release_time_iso):
+    c.execute('''
+        INSERT OR REPLACE INTO isolations (user_id, guild_id, channel_id, role_ids, release_time)
+        VALUES (?, ?, ?, ?, ?)
+    ''', (user_id, guild_id, channel_id, role_ids_json, release_time_iso))
+    conn.commit()
+
+
+def get_isolation(user_id):
+    c.execute('SELECT user_id, guild_id, channel_id, role_ids, release_time FROM isolations WHERE user_id = ?',
+              (user_id,))
+    return c.fetchone()
+
+
+def get_all_isolations():
+    c.execute('SELECT user_id, guild_id, channel_id, role_ids, release_time FROM isolations')
+    return c.fetchall()
+
+
+def remove_isolation(user_id):
+    c.execute('SELECT user_id FROM isolations WHERE user_id = ?', (user_id,))
+    if c.fetchone():
+        c.execute('DELETE FROM isolations WHERE user_id = ?', (user_id,))
+        conn.commit()
