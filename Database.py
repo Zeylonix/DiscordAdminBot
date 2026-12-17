@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS users (
     user_id INTEGER NOT NULL,
     voice_time INTEGER DEFAULT 0,
     coins INTEGER DEFAULT 0,
-    last_bonus_time TEXT
+    last_bonus_time TEXT,
     stream_time INTEGER DEFAULT 0
 )
 ''')
@@ -21,6 +21,14 @@ CREATE TABLE IF NOT EXISTS isolations (
     channel_id INTEGER NOT NULL,
     role_ids TEXT NOT NULL,
     release_time TEXT NOT NULL
+)
+''')
+
+c.execute('''
+CREATE TABLE IF NOT EXISTS bots (
+    bot_id INTEGER PRIMARY KEY,
+    bot_name TEXT,
+    voice_time INTEGER DEFAULT 0
 )
 ''')
 
@@ -92,3 +100,42 @@ def remove_isolation(user_id):
     if c.fetchone():
         c.execute('DELETE FROM isolations WHERE user_id = ?', (user_id,))
         conn.commit()
+
+
+def add_bot(bot_id, bot_name):
+    c.execute('''
+        INSERT INTO bots (bot_id, bot_name, voice_time)
+        VALUES (?, ?, 0)
+        ON CONFLICT(bot_id) DO UPDATE SET
+            bot_name = excluded.bot_name
+    ''', (bot_id, bot_name))
+    conn.commit()
+
+
+def get_bot(bot_id):
+    c.execute('SELECT bot_id, bot_name, voice_time FROM bots WHERE bot_id = ?', (bot_id,))
+    return c.fetchone()
+
+
+def update_bot_voice_time(bot_id, voice_time, bot_name=None):
+    if bot_name is not None:
+        c.execute('''
+            INSERT INTO bots (bot_id, bot_name, voice_time)
+            VALUES (?, ?, ?)
+            ON CONFLICT(bot_id) DO UPDATE SET
+                voice_time = bots.voice_time + excluded.voice_time,
+                bot_name = excluded.bot_name
+        ''', (bot_id, bot_name, voice_time))
+    else:
+        c.execute('''
+            INSERT INTO bots (bot_id, voice_time)
+            VALUES (?, ?)
+            ON CONFLICT(bot_id) DO UPDATE SET
+                voice_time = bots.voice_time + excluded.voice_time
+        ''', (bot_id, voice_time))
+    conn.commit()
+
+
+def get_all_bots():
+    c.execute('SELECT bot_id, bot_name, voice_time FROM bots')
+    return c.fetchall()

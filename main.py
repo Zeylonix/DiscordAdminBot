@@ -7,8 +7,12 @@ from dotenv import load_dotenv
 import disnake
 from disnake.ext import commands, tasks
 
-from Database import get_user, add_user, update_voice_time, update_coins, update_bonus_time, get_last_bonus_time, \
-    update_stream_time, get_all_users, add_isolation, get_isolation, get_all_isolations, remove_isolation
+from Database import (
+    get_user, add_user, update_voice_time, update_coins, update_bonus_time,
+    get_last_bonus_time, update_stream_time, get_all_users,
+    add_isolation, get_isolation, get_all_isolations, remove_isolation,
+    add_bot, get_bot, update_bot_voice_time, get_all_bots
+)
 
 load_dotenv()
 token = os.getenv("BOT_TOKEN")
@@ -19,6 +23,7 @@ LOG_CHANNEL_ID = 1245330407977783369
 bot = commands.Bot(command_prefix="!", help_command=None, intents=(disnake.Intents.all()))
 voice_session_start_times = {}
 stream_session_start_times = {}
+bot_voice_session_start_times = {}
 
 
 @bot.event
@@ -34,6 +39,9 @@ async def on_ready():
         for channel in guild.voice_channels:
             for member in channel.members:
                 if member.bot:
+                    add_bot(member.id, member.display_name)
+                    if member.id not in bot_voice_session_start_times:
+                        bot_voice_session_start_times[member.id] = now
                     continue
                 if not get_user(member.id):
                     add_user(member.id)
@@ -87,7 +95,6 @@ async def check_isolations_loop():
 
 @bot.event
 async def on_member_join(member):
-    # Проверяем, не числится ли вошедший в активной изоляции
     iso = get_isolation(member.id)
     if iso and datetime.now(timezone.utc) < datetime.fromisoformat(iso[4]):
         isolation_role = member.guild.get_role(ISOLATION_ROLE_ID)
@@ -108,7 +115,6 @@ async def on_member_join(member):
     await channel.send(embed=embed)
 
 
-# Команда Profile
 @bot.command()
 async def profile(ctx, member: disnake.Member = None):
     await show_profile(ctx, member)
@@ -121,42 +127,60 @@ async def profile(inter: disnake.ApplicationCommandInteraction, member: disnake.
 
 async def show_profile(ctx_or_inter, member: disnake.Member = None):
     member = member or ctx_or_inter.author
-    user = get_user(member.id)
-    if not user:
-        add_user(member.id)
-        user = get_user(member.id)
-
     now = datetime.now(timezone.utc)
 
-    # Берём сохранённые минуты из БД и плюсуем активную сессию прямо сейчас
-    saved_voice_min = user[2] or 0
-    active_voice_sec = (now - voice_session_start_times[
-        member.id]).total_seconds() if member.id in voice_session_start_times else 0
-    total_voice_hours = (saved_voice_min + active_voice_sec / 60) / 60
+    if member.bot:
+        add_bot(member.id, member.display_name)
+        bot_row = get_bot(member.id)
+        saved_bot_min = (bot_row[2] or 0) if bot_row else 0
+        active_bot_sec = (
+            (now - bot_voice_session_start_times[member.id]).total_seconds()
+            if member.id in bot_voice_session_start_times else 0
+        )
+        total_bot_hours = (saved_bot_min + active_bot_sec / 60) / 60
 
-    saved_stream_min = (user[5] or 0) if len(user) > 5 else 0
-    active_stream_sec = (now - stream_session_start_times[
-        member.id]).total_seconds() if member.id in stream_session_start_times else 0
-    total_stream_hours = (saved_stream_min + active_stream_sec / 60) / 60
+        embed = disnake.Embed(title=f"🤖 {member.display_name} (Bot)", color=0xc540f1)
+        if member.id in bot_voice_session_start_times:
+            embed.description = "🎙️ В войсе"
+        embed.add_field(name="Voice Time", value=f"{total_bot_hours:.2f} hours", inline=False)
+        embed.set_thumbnail(url=member.display_avatar.url)
+    else:
+        user = get_user(member.id)
+        if not user:
+            add_user(member.id)
+            user = get_user(member.id)
 
-    saved_coins = user[3] or 0
-    live_coins = saved_coins + int(active_voice_sec // 60)
+        saved_voice_min = user[2] or 0
+        active_voice_sec = (
+            (now - voice_session_start_times[member.id]).total_seconds()
+            if member.id in voice_session_start_times else 0
+        )
+        total_voice_hours = (saved_voice_min + active_voice_sec / 60) / 60
 
-    # Индикаторы статуса в реальном времени
-    status_badges = []
-    if member.id in voice_session_start_times:
-        status_badges.append("🎙️ В войсе")
-    if member.id in stream_session_start_times:
-        status_badges.append("🔴 Стримит")
+        saved_stream_min = (user[5] or 0) if len(user) > 5 else 0
+        active_stream_sec = (
+            (now - stream_session_start_times[member.id]).total_seconds()
+            if member.id in stream_session_start_times else 0
+        )
+        total_stream_hours = (saved_stream_min + active_stream_sec / 60) / 60
 
-    embed = disnake.Embed(title=f"{member.display_name}'s Profile", color=0xc540f1)
-    if status_badges:
-        embed.description = " • ".join(status_badges)
+        saved_coins = user[3] or 0
+        live_coins = saved_coins + int(active_voice_sec // 60)
 
-    embed.add_field(name="Voice Time", value=f"{total_voice_hours:.2f} hours", inline=False)
-    embed.add_field(name="Stream Time", value=f"{total_stream_hours:.2f} hours", inline=False)
-    embed.add_field(name="Coins", value=f"{live_coins} coins", inline=False)
-    embed.set_thumbnail(url=member.display_avatar.url)
+        status_badges = []
+        if member.id in voice_session_start_times:
+            status_badges.append("🎙️ В войсе")
+        if member.id in stream_session_start_times:
+            status_badges.append("🔴 Стримит")
+
+        embed = disnake.Embed(title=f"{member.display_name}'s Profile", color=0xc540f1)
+        if status_badges:
+            embed.description = " • ".join(status_badges)
+
+        embed.add_field(name="Voice Time", value=f"{total_voice_hours:.2f} hours", inline=False)
+        embed.add_field(name="Stream Time", value=f"{total_stream_hours:.2f} hours", inline=False)
+        embed.add_field(name="Coins", value=f"{live_coins} coins", inline=False)
+        embed.set_thumbnail(url=member.display_avatar.url)
 
     if isinstance(ctx_or_inter, disnake.ApplicationCommandInteraction):
         await ctx_or_inter.response.send_message(embed=embed, ephemeral=True)
@@ -203,10 +227,28 @@ async def live_checkpoint_loop():
             update_stream_time(user_id, full_minutes)
             stream_session_start_times[user_id] = start_time + timedelta(minutes=full_minutes)
 
+    for bot_id, start_time in list(bot_voice_session_start_times.items()):
+        full_minutes = int((now - start_time).total_seconds() // 60)
+        if full_minutes > 0:
+            update_bot_voice_time(bot_id, full_minutes)
+            bot_voice_session_start_times[bot_id] = start_time + timedelta(minutes=full_minutes)
+
 
 @bot.event
 async def on_voice_state_update(member, before, after):
+    now = datetime.now(timezone.utc)
+
+    # Ботов считаем отдельно в таблицу bots (без коинов и без влияния на стримы людей)
     if member.bot:
+        if after.channel is not None and member.id not in bot_voice_session_start_times:
+            add_bot(member.id, member.display_name)
+            bot_voice_session_start_times[member.id] = now
+        elif before.channel is not None and after.channel is None:
+            start_time = bot_voice_session_start_times.pop(member.id, None)
+            if start_time:
+                duration = int((now - start_time).total_seconds() // 60)
+                if duration > 0:
+                    update_bot_voice_time(member.id, duration, member.display_name)
         return
 
     if not get_user(member.id):
@@ -214,11 +256,9 @@ async def on_voice_state_update(member, before, after):
 
     now = datetime.now(timezone.utc)
 
-    # Вход в голосовой канал
     if before.channel is None and after.channel is not None:
         voice_session_start_times[member.id] = now
 
-    # Выход из голосового канала
     elif before.channel is not None and after.channel is None:
         start_time = voice_session_start_times.pop(member.id, None)
         if start_time:
@@ -239,7 +279,6 @@ async def on_voice_state_update(member, before, after):
         recalculate_channel_streams(after.channel, now)
 
 
-# Команда Top (лидерборд с учётом лайв-сессий)
 @bot.command()
 async def top(ctx, category: str = "all"):
     await show_top(ctx, category.lower())
@@ -256,6 +295,7 @@ async def top(
                 "Часы в войсе (топ-10)": "voice",
                 "Часы стримов (топ-10)": "stream",
                 "Коины (топ-10)": "coins",
+                "Боты в войсе (топ-10)": "bots"
             }
         )
 ):
@@ -268,89 +308,104 @@ async def show_top(ctx_or_inter, category: str = "all"):
         return
 
     now = datetime.now(timezone.utc)
-    rows = get_all_users()
-    stats = []
-
-    for user_id, voice_min, coins, stream_min in rows:
-        member = guild.get_member(user_id)
-        if member is None or member.bot:
-            continue
-
-        active_voice_sec = (
-            (now - voice_session_start_times[user_id]).total_seconds()
-            if user_id in voice_session_start_times else 0
-        )
-        active_stream_sec = (
-            (now - stream_session_start_times[user_id]).total_seconds()
-            if user_id in stream_session_start_times else 0
-        )
-
-        total_voice_hours = ((voice_min or 0) + active_voice_sec / 60) / 60
-        total_stream_hours = ((stream_min or 0) + active_stream_sec / 60) / 60
-        total_coins = (coins or 0) + int(active_voice_sec // 60)
-
-        live_mark = ""
-        if user_id in stream_session_start_times:
-            live_mark = " 🔴"
-        elif user_id in voice_session_start_times:
-            live_mark = " 🎙️"
-
-        stats.append({
-            "member": member,
-            "live": live_mark,
-            "voice": total_voice_hours,
-            "stream": total_stream_hours,
-            "coins": total_coins,
-        })
-
     medals = ["🥇", "🥈", "🥉"]
-
-    def format_lines(key: str, suffix: str, limit: int) -> str:
-        filtered = [item for item in stats if item[key] > 0]
-        sorted_list = sorted(filtered, key=lambda x: x[key], reverse=True)
-        lines = []
-        for idx, item in enumerate(sorted_list[:limit]):
-            prefix = medals[idx] if idx < 3 else f"**{idx + 1}.**"
-            val = f"{item[key]:.2f}" if isinstance(item[key], float) else f"{item[key]}"
-            lines.append(f"{prefix} **{item['member'].display_name}**{item['live']} — **{val}** {suffix}")
-        return "\n".join(lines) if lines else "Пока нет данных"
-
     embed = disnake.Embed(title=f"🏆 Лидерборд сервера {guild.name}", color=0xc540f1)
 
-    if category in ("voice", "войс"):
+    if category in ("bots", "боты", "бот"):
+        bot_stats = []
+        seen_ids = set()
+
+        for bot_id, bot_name, voice_min in get_all_bots():
+            seen_ids.add(bot_id)
+            member = guild.get_member(bot_id)
+            if member is None:
+                continue
+            active_sec = (
+                (now - bot_voice_session_start_times[bot_id]).total_seconds()
+                if bot_id in bot_voice_session_start_times else 0
+            )
+            total_hours = ((voice_min or 0) + active_sec / 60) / 60
+            live_mark = " 🎙️" if bot_id in bot_voice_session_start_times else ""
+            if total_hours > 0:
+                bot_stats.append((member.display_name, live_mark, total_hours))
+
+        for bot_id, start_time in bot_voice_session_start_times.items():
+            if bot_id in seen_ids:
+                continue
+            member = guild.get_member(bot_id)
+            if member is None:
+                continue
+            total_hours = (now - start_time).total_seconds() / 3600
+            if total_hours > 0:
+                bot_stats.append((member.display_name, " 🎙️", total_hours))
+
+        bot_stats.sort(key=lambda x: x[2], reverse=True)
+        bot_lines = []
+        for bot_idx, (name, live_mark, hours) in enumerate(bot_stats[:10]):
+            bot_prefix = medals[bot_idx] if bot_idx < 3 else f"**{bot_idx + 1}.**"
+            bot_lines.append(f"{bot_prefix} **{name}**{live_mark} — **{hours:.2f}** ч.")
+
         embed.add_field(
-            name="🎙️ Топ-10 по времени в войсе",
-            value=format_lines("voice", "ч.", 10),
-            inline=False
-        )
-    elif category in ("stream", "стрим", "стримы"):
-        embed.add_field(
-            name="🔴 Топ-10 по времени стримов",
-            value=format_lines("stream", "ч.", 10),
-            inline=False
-        )
-    elif category in ("coins", "коины"):
-        embed.add_field(
-            name="🪙 Топ-10 по коинам",
-            value=format_lines("coins", "коинов", 10),
+            name="🤖 Топ-10 ботов в войсе",
+            value="\n".join(bot_lines) if bot_lines else "Пока нет данных",
             inline=False
         )
     else:
-        embed.add_field(
-            name="🎙️ Топ-5 по времени в войсе",
-            value=format_lines("voice", "ч.", 5),
-            inline=False
-        )
-        embed.add_field(
-            name="🔴 Топ-5 по времени стримов",
-            value=format_lines("stream", "ч.", 5),
-            inline=False
-        )
-        embed.add_field(
-            name="🪙 Топ-5 по коинам",
-            value=format_lines("coins", "коинов", 5),
-            inline=False
-        )
+        rows = get_all_users()
+        stats = []
+
+        for user_id, voice_min, coins, stream_min in rows:
+            member = guild.get_member(user_id)
+            if member is None or member.bot:
+                continue
+
+            active_voice_sec = (
+                (now - voice_session_start_times[user_id]).total_seconds()
+                if user_id in voice_session_start_times else 0
+            )
+            active_stream_sec = (
+                (now - stream_session_start_times[user_id]).total_seconds()
+                if user_id in stream_session_start_times else 0
+            )
+
+            total_voice_hours = ((voice_min or 0) + active_voice_sec / 60) / 60
+            total_stream_hours = ((stream_min or 0) + active_stream_sec / 60) / 60
+            total_coins = (coins or 0) + int(active_voice_sec // 60)
+
+            live_mark = ""
+            if user_id in stream_session_start_times:
+                live_mark = " 🔴"
+            elif user_id in voice_session_start_times:
+                live_mark = " 🎙️"
+
+            stats.append({
+                "member": member,
+                "live": live_mark,
+                "voice": total_voice_hours,
+                "stream": total_stream_hours,
+                "coins": total_coins,
+            })
+
+        def format_lines(key: str, suffix: str, limit: int) -> str:
+            filtered = [item for item in stats if item[key] > 0]
+            sorted_list = sorted(filtered, key=lambda x: x[key], reverse=True)
+            lines = []
+            for idx, item in enumerate(sorted_list[:limit]):
+                prefix = medals[idx] if idx < 3 else f"**{idx + 1}.**"
+                val = f"{item[key]:.2f}" if isinstance(item[key], float) else f"{item[key]}"
+                lines.append(f"{prefix} **{item['member'].display_name}**{item['live']} — **{val}** {suffix}")
+            return "\n".join(lines) if lines else "Пока нет данных"
+
+        if category in ("voice", "войс"):
+            embed.add_field(name="🎙️ Топ-10 по времени в войсе", value=format_lines("voice", "ч.", 10), inline=False)
+        elif category in ("stream", "стрим", "стримы"):
+            embed.add_field(name="🔴 Топ-10 по времени стримов", value=format_lines("stream", "ч.", 10), inline=False)
+        elif category in ("coins", "коины"):
+            embed.add_field(name="🪙 Топ-10 по коинам", value=format_lines("coins", "коинов", 10), inline=False)
+        else:
+            embed.add_field(name="🎙️ Топ-5 по времени в войсе", value=format_lines("voice", "ч.", 5), inline=False)
+            embed.add_field(name="🔴 Топ-5 по времени стримов", value=format_lines("stream", "ч.", 5), inline=False)
+            embed.add_field(name="🪙 Топ-5 по коинам", value=format_lines("coins", "коинов", 5), inline=False)
 
     embed.set_footer(text="Учитываются текущие активные сессии в реальном времени")
 
@@ -489,7 +544,6 @@ async def isolate(
         await inter.response.send_message("Роль изоляции не найдена на сервере.", ephemeral=True)
         return
 
-    # Если человек уже в карцере, не перезаписываем его старые роли ролью карцера
     existing_iso = get_isolation(member.id)
     if existing_iso:
         role_ids_json = existing_iso[3]
@@ -503,7 +557,6 @@ async def isolate(
     release_time = datetime.now(timezone.utc) + timedelta(days=days)
     add_isolation(member.id, inter.guild.id, inter.channel.id, role_ids_json, release_time.isoformat())
 
-    # Сохраняем системные интеграционные роли (например, Nitro Booster), если они есть
     managed_roles = [r for r in member.roles if r.managed]
     await member.edit(roles=managed_roles + [isolation_role], reason=f"Изоляция: {reason}")
 
