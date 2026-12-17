@@ -275,11 +275,11 @@ async def show_profile(ctx_or_inter, member: disnake.Member = None):
 
         embed.add_field(name="Voice Time", value=f"{total_voice_hours:.2f} hours", inline=False)
         embed.add_field(name="Stream Time", value=f"{total_stream_hours:.2f} hours", inline=False)
-        embed.add_field(name="Coins", value=f"{live_coins} coins", inline=False)
         saved_xp = (user[6] or 0) if len(user) > 6 else 0
         total_xp = saved_xp + int(active_voice_sec // 60) * VOICE_XP_PER_MINUTE
         level, cur_xp, need_xp = get_level_progress(total_xp)
         embed.add_field(name="Level", value=f"{level} ({cur_xp} / {need_xp} XP)", inline=False)
+        embed.add_field(name="Coins", value=f"{live_coins} coins", inline=False)
         embed.set_thumbnail(url=member.display_avatar.url)
 
     if isinstance(ctx_or_inter, disnake.ApplicationCommandInteraction):
