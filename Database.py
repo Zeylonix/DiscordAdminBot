@@ -32,6 +32,28 @@ CREATE TABLE IF NOT EXISTS bots (
 )
 ''')
 
+c.execute('''
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    voice_time INTEGER DEFAULT 0,
+    coins INTEGER DEFAULT 0,
+    last_bonus_time TEXT,
+    stream_time INTEGER DEFAULT 0,
+    xp INTEGER DEFAULT 0,
+    level INTEGER DEFAULT 0
+)
+''')
+
+c.execute("PRAGMA table_info(users)")
+columns = [column[1] for column in c.fetchall()]
+if 'stream_time' not in columns:
+    c.execute('ALTER TABLE users ADD COLUMN stream_time INTEGER DEFAULT 0')
+if 'xp' not in columns:
+    c.execute('ALTER TABLE users ADD COLUMN xp INTEGER DEFAULT 0')
+if 'level' not in columns:
+    c.execute('ALTER TABLE users ADD COLUMN level INTEGER DEFAULT 0')
+
 conn.commit()
 
 
@@ -72,8 +94,17 @@ def get_last_bonus_time(user_id):
 
 
 def get_all_users():
-    c.execute('SELECT user_id, voice_time, coins, stream_time FROM users')
+    c.execute('SELECT user_id, voice_time, coins, stream_time, xp, level FROM users')
     return c.fetchall()
+
+
+def update_xp(user_id, xp_gain, new_level):
+    c.execute('''
+        UPDATE users
+        SET xp = COALESCE(xp, 0) + ?, level = ?
+        WHERE user_id = ?
+    ''', (xp_gain, new_level, user_id))
+    conn.commit()
 
 
 def add_isolation(user_id, guild_id, channel_id, role_ids_json, release_time_iso):

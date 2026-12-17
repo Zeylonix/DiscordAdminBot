@@ -1,4 +1,5 @@
 import json
+import random
 from datetime import datetime, timezone, timedelta
 
 import os
@@ -9,10 +10,20 @@ from disnake.ext import commands, tasks
 
 from Database import (
     get_user, add_user, update_voice_time, update_coins, update_bonus_time,
-    get_last_bonus_time, update_stream_time, get_all_users,
+    get_last_bonus_time, update_stream_time, get_all_users, update_xp,
     add_isolation, get_isolation, get_all_isolations, remove_isolation,
     add_bot, get_bot, update_bot_voice_time, get_all_bots
 )
+
+# Настройки системы уровней
+LEVEL_UP_CHANNEL_ID = 0  # ID канала для поздравлений с уровнем из войса (0 = не слать)
+MESSAGE_XP_COOLDOWN = 30  # Кулдаун в секундах между начислениями за сообщения
+MESSAGE_MIN_LENGTH = 5  # Минимум символов в сообщении
+MESSAGE_XP_MIN = 10
+MESSAGE_XP_MAX = 15
+VOICE_XP_PER_MINUTE = 10
+
+message_xp_cooldowns = {}
 
 load_dotenv()
 token = os.getenv("BOT_TOKEN")
@@ -24,6 +35,91 @@ bot = commands.Bot(command_prefix="!", help_command=None, intents=(disnake.Inten
 voice_session_start_times = {}
 stream_session_start_times = {}
 bot_voice_session_start_times = {}
+
+
+def xp_for_next_level(level: int) -> int:
+    return 5 * (level ** 2) + 50 * level + 100
+
+
+def get_level_progress(total_xp: int):
+    """Возвращает (уровень, текущий_опыт_на_уровне, нужно_до_следующего)."""
+    level = 0
+    remaining_xp = max(0, int(total_xp))
+    while True:
+        needed = xp_for_next_level(level)
+        if remaining_xp < needed:
+            return level, remaining_xp, needed
+        remaining_xp -= needed
+        level += 1
+
+
+def make_progress_bar(current: int, needed: int, length: int = 12) -> str:
+    if needed <= 0:
+        return "▓" * length
+    ratio = max(0.0, min(1.0, current / needed))
+    filled = int(round(ratio * length))
+    return "▓" * filled + "░" * (length - filled)
+
+
+async def grant_xp(user_id: int, amount: int, display_name: str = None, channel=None):
+    if amount <= 0:
+        return
+
+    user = get_user(user_id)
+    if not user:
+        add_user(user_id)
+        user = get_user(user_id)
+
+    old_xp = (user[6] or 0) if len(user) > 6 else 0
+    old_level = get_level_progress(old_xp)[0]
+
+    new_xp = old_xp + amount
+    new_level = get_level_progress(new_xp)[0]
+
+    update_xp(user_id, amount, new_level)
+
+    if new_level > old_level:
+        target_channel = channel or (bot.get_channel(LEVEL_UP_CHANNEL_ID) if LEVEL_UP_CHANNEL_ID else None)
+        if target_channel:
+            name = display_name
+            if name is None and hasattr(target_channel, "guild"):
+                m = target_channel.guild.get_member(user_id)
+                name = m.display_name if m else f"Участник {user_id}"
+            name = name or f"Участник {user_id}"
+
+            embed = disnake.Embed(
+                title="🎉 Новый уровень!",
+                description=f"**{name}** достиг **{new_level}** уровня!",
+                color=0xc540f1
+            )
+            try:
+                await target_channel.send(
+                    embed=embed,
+                    allowed_mentions=disnake.AllowedMentions.none()
+                )
+            except disnake.HTTPException:
+                pass
+
+
+@bot.event
+async def on_message(message: disnake.Message):
+    if not message.author.bot and message.guild and not message.content.startswith("!"):
+        clean_text = message.content.strip()
+        unique_chars = set(clean_text.lower().replace(" ", ""))
+        if len(clean_text) >= MESSAGE_MIN_LENGTH and len(unique_chars) >= 3:
+            now = datetime.now(timezone.utc)
+            last_time = message_xp_cooldowns.get(message.author.id)
+            if last_time is None or (now - last_time).total_seconds() >= MESSAGE_XP_COOLDOWN:
+                message_xp_cooldowns[message.author.id] = now
+                xp_gain = random.randint(MESSAGE_XP_MIN, MESSAGE_XP_MAX)
+                await grant_xp(
+                    message.author.id,
+                    xp_gain,
+                    display_name=message.author.display_name,
+                    channel=message.channel
+                )
+
+    await bot.process_commands(message)
 
 
 @bot.event
@@ -180,6 +276,10 @@ async def show_profile(ctx_or_inter, member: disnake.Member = None):
         embed.add_field(name="Voice Time", value=f"{total_voice_hours:.2f} hours", inline=False)
         embed.add_field(name="Stream Time", value=f"{total_stream_hours:.2f} hours", inline=False)
         embed.add_field(name="Coins", value=f"{live_coins} coins", inline=False)
+        saved_xp = (user[6] or 0) if len(user) > 6 else 0
+        total_xp = saved_xp + int(active_voice_sec // 60) * VOICE_XP_PER_MINUTE
+        level, cur_xp, need_xp = get_level_progress(total_xp)
+        embed.add_field(name="Level", value=f"{level} ({cur_xp} / {need_xp} XP)", inline=False)
         embed.set_thumbnail(url=member.display_avatar.url)
 
     if isinstance(ctx_or_inter, disnake.ApplicationCommandInteraction):
@@ -209,17 +309,17 @@ def recalculate_channel_streams(channel, now: datetime):
                 update_stream_time(m.id, duration)
 
 
-@tasks.loop(minutes=5)
+@tasks.loop(minutes=1)
 async def live_checkpoint_loop():
     now = datetime.now(timezone.utc)
 
     for user_id, start_time in list(voice_session_start_times.items()):
         full_minutes = int((now - start_time).total_seconds() // 60)
         if full_minutes > 0:
+            voice_session_start_times[user_id] = start_time + timedelta(minutes=full_minutes)
             update_voice_time(user_id, full_minutes)
             update_coins(user_id, full_minutes)
-            # Сдвигаем старт ровно на целые минуты, чтобы не терять остаток секунд
-            voice_session_start_times[user_id] = start_time + timedelta(minutes=full_minutes)
+            await grant_xp(user_id, full_minutes * VOICE_XP_PER_MINUTE)
 
     for user_id, start_time in list(stream_session_start_times.items()):
         full_minutes = int((now - start_time).total_seconds() // 60)
@@ -238,7 +338,6 @@ async def live_checkpoint_loop():
 async def on_voice_state_update(member, before, after):
     now = datetime.now(timezone.utc)
 
-    # Ботов считаем отдельно в таблицу bots (без коинов и без влияния на стримы людей)
     if member.bot:
         if after.channel is not None and member.id not in bot_voice_session_start_times:
             add_bot(member.id, member.display_name)
@@ -266,6 +365,7 @@ async def on_voice_state_update(member, before, after):
             if duration > 0:
                 update_voice_time(member.id, duration)
                 update_coins(member.id, duration)
+                await grant_xp(member.id, duration * VOICE_XP_PER_MINUTE, display_name=member.display_name)
 
         stream_start = stream_session_start_times.pop(member.id, None)
         if stream_start:
@@ -294,8 +394,10 @@ async def top(
                 "Общий топ (топ-5 по всем категориям)": "all",
                 "Часы в войсе (топ-10)": "voice",
                 "Часы стримов (топ-10)": "stream",
+                "Уровень и опыт (топ-10)": "xp",
                 "Коины (топ-10)": "coins",
                 "Боты в войсе (топ-10)": "bots"
+
             }
         )
 ):
@@ -354,7 +456,7 @@ async def show_top(ctx_or_inter, category: str = "all"):
         rows = get_all_users()
         stats = []
 
-        for user_id, voice_min, coins, stream_min in rows:
+        for user_id, voice_min, coins, stream_min, saved_xp, _saved_level in rows:
             member = guild.get_member(user_id)
             if member is None or member.bot:
                 continue
@@ -370,6 +472,7 @@ async def show_top(ctx_or_inter, category: str = "all"):
 
             total_voice_hours = ((voice_min or 0) + active_voice_sec / 60) / 60
             total_stream_hours = ((stream_min or 0) + active_stream_sec / 60) / 60
+            total_xp = (saved_xp or 0) + int(active_voice_sec // 60) * VOICE_XP_PER_MINUTE
             total_coins = (coins or 0) + int(active_voice_sec // 60)
 
             live_mark = ""
@@ -384,6 +487,7 @@ async def show_top(ctx_or_inter, category: str = "all"):
                 "voice": total_voice_hours,
                 "stream": total_stream_hours,
                 "coins": total_coins,
+                "xp": total_xp,
             })
 
         def format_lines(key: str, suffix: str, limit: int) -> str:
@@ -392,19 +496,27 @@ async def show_top(ctx_or_inter, category: str = "all"):
             lines = []
             for idx, item in enumerate(sorted_list[:limit]):
                 prefix = medals[idx] if idx < 3 else f"**{idx + 1}.**"
-                val = f"{item[key]:.2f}" if isinstance(item[key], float) else f"{item[key]}"
-                lines.append(f"{prefix} **{item['member'].display_name}**{item['live']} — **{val}** {suffix}")
+                if key == "xp":
+                    lvl = get_level_progress(item["xp"])[0]
+                    lines.append(
+                        f"{prefix} **{item['member'].display_name}**{item['live']} — ур. **{lvl}** ({item['xp']} XP)")
+                else:
+                    val = f"{item[key]:.2f}" if isinstance(item[key], float) else f"{item[key]}"
+                    lines.append(f"{prefix} **{item['member'].display_name}**{item['live']} — **{val}** {suffix}")
             return "\n".join(lines) if lines else "Пока нет данных"
 
         if category in ("voice", "войс"):
             embed.add_field(name="🎙️ Топ-10 по времени в войсе", value=format_lines("voice", "ч.", 10), inline=False)
         elif category in ("stream", "стрим", "стримы"):
             embed.add_field(name="🔴 Топ-10 по времени стримов", value=format_lines("stream", "ч.", 10), inline=False)
+        elif category in ("xp", "level", "уровень", "опыт"):
+            embed.add_field(name="⭐ Топ-10 по уровню и опыту", value=format_lines("xp", "XP", 10), inline=False)
         elif category in ("coins", "коины"):
             embed.add_field(name="🪙 Топ-10 по коинам", value=format_lines("coins", "коинов", 10), inline=False)
         else:
             embed.add_field(name="🎙️ Топ-5 по времени в войсе", value=format_lines("voice", "ч.", 5), inline=False)
             embed.add_field(name="🔴 Топ-5 по времени стримов", value=format_lines("stream", "ч.", 5), inline=False)
+            embed.add_field(name="⭐ Топ-5 по уровню и опыту", value=format_lines("xp", "XP", 5), inline=False)
             embed.add_field(name="🪙 Топ-5 по коинам", value=format_lines("coins", "коинов", 5), inline=False)
 
     embed.set_footer(text="Учитываются текущие активные сессии в реальном времени")
@@ -423,7 +535,119 @@ async def show_top(ctx_or_inter, category: str = "all"):
         await ctx_or_inter.message.delete()
 
 
-# Команда Bonus
+@bot.command()
+async def rank(ctx, member: disnake.Member = None):
+    await show_rank(ctx, member)
+
+
+@bot.slash_command(description="Посмотреть уровень и опыт пользователя.")
+async def rank(
+        inter: disnake.ApplicationCommandInteraction,
+        user: str = commands.Param(default=None, description="Выберите участника из списка или введите ник")
+):
+    target_member = None
+    if user and inter.guild:
+        if user.isdigit():
+            target_member = inter.guild.get_member(int(user))
+        if target_member is None:
+            query = user.lower()
+            target_member = disnake.utils.find(
+                lambda m: m.display_name.lower() == query or m.name.lower() == query,
+                inter.guild.members
+            )
+        if target_member is None:
+            await inter.response.send_message(
+                embed=disnake.Embed(
+                    title="Ошибка",
+                    description="Пользователь не найден на сервере.",
+                    color=0xc540f1
+                ),
+                ephemeral=True
+            )
+            return
+
+    await show_rank(inter, target_member)
+
+
+@rank.autocomplete("user")
+async def rank_user_autocomplete(inter: disnake.ApplicationCommandInteraction, current: str):
+    if not inter.guild:
+        return {}
+    query = current.lower()
+    matches = {}
+    for m in inter.guild.members:
+        if m.bot:
+            continue
+        if query in m.display_name.lower() or query in m.name.lower():
+            label = f"{m.display_name} ({m.name})" if m.display_name != m.name else m.display_name
+            matches[label[:100]] = str(m.id)
+            if len(matches) >= 25:
+                break
+    return matches
+
+
+async def show_rank(ctx_or_inter, member: disnake.Member = None):
+    guild = ctx_or_inter.guild
+    if guild is None:
+        return
+
+    member = member or ctx_or_inter.author
+    if member.bot:
+        msg = "У ботов нет уровней и опыта — для них считается только время в войсе."
+        if isinstance(ctx_or_inter, disnake.ApplicationCommandInteraction):
+            await ctx_or_inter.response.send_message(msg, ephemeral=True)
+        else:
+            await ctx_or_inter.send(msg)
+            await ctx_or_inter.message.delete()
+        return
+
+    user = get_user(member.id)
+    if not user:
+        add_user(member.id)
+        user = get_user(member.id)
+
+    now = datetime.now(timezone.utc)
+    saved_xp = (user[6] or 0) if len(user) > 6 else 0
+    active_voice_sec = (
+        (now - voice_session_start_times[member.id]).total_seconds()
+        if member.id in voice_session_start_times else 0
+    )
+    total_xp = saved_xp + int(active_voice_sec // 60) * VOICE_XP_PER_MINUTE
+    level, cur_xp, need_xp = get_level_progress(total_xp)
+    percent = int((cur_xp / need_xp) * 100) if need_xp > 0 else 100
+    bar = make_progress_bar(cur_xp, need_xp, length=12)
+
+    xp_ranking = []
+    for uid, _v_min, _coins, _s_min, u_xp, _u_lvl in get_all_users():
+        m = guild.get_member(uid)
+        if m is None or m.bot:
+            continue
+        act_sec = (now - voice_session_start_times[uid]).total_seconds() if uid in voice_session_start_times else 0
+        xp_ranking.append((uid, (u_xp or 0) + int(act_sec // 60) * VOICE_XP_PER_MINUTE))
+
+    xp_ranking.sort(key=lambda x: x[1], reverse=True)
+    place = next((i + 1 for i, (uid, _) in enumerate(xp_ranking) if uid == member.id), len(xp_ranking))
+
+    embed = disnake.Embed(title=f"📊 Уровень — {member.display_name}", color=0xc540f1)
+    if member.id in voice_session_start_times:
+        embed.description = "🎙️ В войсе"
+    embed.add_field(name="Уровень", value=f"**{level}**", inline=True)
+    embed.add_field(name="Место в топе", value=f"**#{place}**", inline=True)
+    embed.add_field(name="Всего опыта", value=f"**{total_xp}** XP", inline=True)
+    embed.add_field(
+        name=f"Прогресс до {level + 1} ур.",
+        value=f"`{bar}` **{percent}%** (`{cur_xp} / {need_xp} XP`)",
+        inline=False
+    )
+    embed.set_thumbnail(url=member.display_avatar.url)
+
+    if isinstance(ctx_or_inter, disnake.ApplicationCommandInteraction):
+        await ctx_or_inter.response.send_message(embed=embed, ephemeral=True)
+    else:
+        await ctx_or_inter.send(embed=embed)
+        await ctx_or_inter.message.delete()
+
+
 @bot.command()
 async def bonus(ctx):
     await give_bonus(ctx)
@@ -534,10 +758,10 @@ async def send_help_message(interaction_or_context):
     default_member_permissions=disnake.Permissions(ban_members=True)
 )
 async def isolate(
-    inter: disnake.ApplicationCommandInteraction,
-    member: disnake.Member,
-    days: int,
-    reason: str
+        inter: disnake.ApplicationCommandInteraction,
+        member: disnake.Member,
+        days: int,
+        reason: str
 ):
     isolation_role = inter.guild.get_role(ISOLATION_ROLE_ID)
     if isolation_role is None:
